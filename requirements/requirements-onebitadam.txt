@@ -1,1 +1,3 @@
 cupy-cuda111==8.6.0
+
+fastrlock==0.8.2

@@ -977,6 +977,111 @@ class NeoXArgsTraining(NeoXArgsTemplate):
     Whether to calculate character level perplexity as well as token level perplexity. (may incur a time cost)
     """
 
+    # ------------------------------------------------------------------ CE + GRPO (see GRPO_DESIGN.md)
+    grpo_enabled: bool = False
+    """
+    If True, every optimizer step uses loss = CE + grpo_weight * GRPO (one train_batch, one update).
+    If False, training is the unchanged CE-only path.
+    """
+
+    grpo_weight: float = 1.0
+    """lambda: weight of the mean GRPO loss relative to the mean CE loss."""
+
+    grpo_group_size: int = 8
+    """G: sampled continuations per prompt."""
+
+    grpo_prompts_per_microbatch: int = 4
+    """Prompts per GRPO micro-batch (rows per GRPO micro-batch = this * grpo_group_size), per GPU."""
+
+    grpo_microbatches: int = 1
+    """m: GRPO micro-batches added to each step, per GPU (prompts are taken from this step's CE samples)."""
+
+    grpo_split: Literal["encoder", "fraction", "chunks"] = "encoder"
+    """
+    'encoder': continuation length L = grpo_gen_len (measured for the reward encoder by reward_study.py);
+    'fraction': L = round((1 - grpo_prompt_frac) * (seq_length + 1)). Prompt = the remaining first tokens.
+    'chunks': each sample is cut into non-overlapping (prompt grpo_prompt_len, truth grpo_truth_len) pairs;
+              the model generates max(grpo_windows) tokens and the reward is the best window (see grpo_windows).
+    """
+
+    grpo_prompt_len: int = 256
+    """Prompt length for grpo_split='chunks'."""
+
+    grpo_truth_len: int = 64
+    """True-continuation length for grpo_split='chunks'."""
+
+    grpo_windows: list = None
+    """grpo_split='chunks': first-N-token windows of each sample scored against the truth; reward = the best one,
+    and only the tokens of the winning window are trained. Default [grpo_truth_len] (one fixed window)."""
+
+    grpo_skip_eod_truth: bool = True
+    """grpo_split='chunks': skip pairs whose truth contains <|endoftext|> (truth continues another document)."""
+
+    grpo_pad_rows: bool = False
+    """grpo_split='chunks': pad GRPO rows to seq_length + 1 (masked) instead of short rows. Fallback only."""
+
+    grpo_gen_len: int = 160
+    """L for grpo_split='encoder' (MiniLM: 160 Pythia tokens fit 99% of the time)."""
+
+    grpo_prompt_frac: float = 0.1
+    """Prompt fraction for grpo_split='fraction'."""
+
+    grpo_min_gen_len: int = 32
+    """Minimum allowed L."""
+
+    grpo_temperature: float = 1.0
+    """Sampling temperature for rollouts."""
+
+    grpo_top_k: int = 0
+    """Top-k for rollouts (0 = disabled)."""
+
+    grpo_top_p: float = 1.0
+    """Top-p for rollouts (1.0 = disabled)."""
+
+    grpo_clip_eps: float = 0.2
+    """PPO/GRPO ratio clip epsilon (inactive with one update per rollout, kept for correctness)."""
+
+    grpo_reward_encoder: Literal["minilm", "mpnet", "pythia_ref"] = "mpnet"
+    """Encoder whose cosine similarity (sample vs true continuation) is the reward."""
+
+    grpo_monitor_encoders: list = None
+    """Extra encoders that score every rollout for monitoring only, e.g. ['mpnet', 'pythia_ref']."""
+
+    grpo_kl_beta: float = 0.0
+    """beta: weight of the KL penalty to the frozen reference model (0 = off)."""
+
+    grpo_kl_type: Literal["k3", "full"] = "k3"
+    """'k3': sampled-token estimator of KL(pi||ref); 'full': forward KL(ref||pi) over the vocab (soft-label CE)."""
+
+    grpo_hf_dir: str = None
+    """HF model directory with config.json + tokenizer of the same architecture (e.g. hf-eleuther-143000).
+    Its weights are only used for the reference model; the rollout model gets the live training weights."""
+
+    grpo_ref_load: str = None
+    """HF directory of the frozen reference model (default: grpo_hf_dir). Loaded only if grpo_kl_beta > 0,
+    pythia_ref is used, or for KL monitoring (grpo_log_ref_kl)."""
+
+    grpo_log_ref_kl: bool = False
+    """Log the k3 KL to the reference at generated positions even when grpo_kl_beta == 0 (loads the reference)."""
+
+    grpo_gen_chunk: int = 1
+    """Prompts per HF generate call (memory: HF 4.24 computes logits for all prompt positions at prefill)."""
+
+    grpo_rollout_dtype: Literal["fp16", "fp32"] = "fp32"
+    """Precision of the HF rollout copy (fp32 matches the training policy best)."""
+
+    grpo_eod_mode: Literal["newline", "strip", "keep"] = "newline"
+    """How <|endoftext|> appears in text given to the reward encoders."""
+
+    grpo_center_spans: int = 256
+    """Random data spans used to estimate the mean vector for pythia_ref centering."""
+
+    grpo_seed: int = 1234
+    """Base seed for prompt selection and sampling (combined with iteration and rank)."""
+
+    grpo_diag_interval: int = 0
+    """Every K steps measure ||g_CE||, ||g_GRPO|| and their cosine (no optimizer step). 0 = off. Experimental."""
+
 
 @dataclass
 class NeoXArgsTextgen(NeoXArgsTemplate):

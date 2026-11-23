@@ -38,6 +38,7 @@ from megatron.model.transformer import (
 )
 from megatron.model.gmlp import GMLPBlock
 from megatron.model.word_embeddings import EmbeddingPipe, SoftEmbedding
+from megatron.grpo import combined_loss
 
 # Pipeline parallelism
 from deepspeed.pipe import PipelineModule, LayerSpec, TiedLayerSpec
@@ -122,7 +123,12 @@ class GPT2ModelPipe(PipelineModule, torch.nn.Module):
 
         super().__init__(
             layers=self.specs,
-            loss_fn=partial(cross_entropy, _fp16=self.neox_args.fp16_lm_cross_entropy),
+            # combined_loss == cross_entropy for normal (2-element) labels; adds the GRPO term for GRPO micro-batches
+            loss_fn=partial(
+                combined_loss,
+                _fp16=self.neox_args.fp16_lm_cross_entropy,
+                neox_args=self.neox_args,
+            ),
             topology=topology,
             activation_checkpoint_interval=self.neox_args.checkpoint_num_layers
             if self.neox_args.checkpoint_activations

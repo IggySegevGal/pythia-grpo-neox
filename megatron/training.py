@@ -87,6 +87,12 @@ def pretrain(neox_args):
     )
     timers("model and optimizer").stop()
 
+    grpo = None
+    if neox_args.grpo_enabled:
+        from megatron.grpo import GRPOHelper
+
+        grpo = GRPOHelper(neox_args, model)
+
     # Data stuff.
     timers("train/valid/test data iterators").start()
     (
@@ -121,6 +127,7 @@ def pretrain(neox_args):
             lr_scheduler=lr_scheduler,
             train_data_iterator=train_data_iterator,
             valid_data_iterator=valid_data_iterator,
+            grpo=grpo,
         )
 
     if neox_args.do_valid:
@@ -210,6 +217,13 @@ def get_batch_pipe(data, neox_args):
     tokens, labels, loss_mask, attention_mask, position_ids = _get_batch(
         neox_args, neox_args.tokenizer, keys, data, datatype
     )
+
+    # GRPO micro-batch: same inputs, extended labels (labels, grpo_mask, grpo_adv[, grpo_ref])
+    if isinstance(data, dict) and "grpo_adv" in data:
+        from megatron.grpo import GRPO_KEYS
+
+        extra = tuple(data[k].to(tokens.device) for k in GRPO_KEYS if k in data)
+        return (tokens, position_ids, attention_mask), (labels, *extra)
 
     # unpack data
     return (tokens, position_ids, attention_mask), (labels, loss_mask)
@@ -479,14 +493,23 @@ def backward_step(neox_args, timers, optimizer, model, loss):
         raise ValueError("Must be using deepspeed to run neox")
 
 
-def train_step(neox_args, timers, data_iterator, model, optimizer, lr_scheduler):
+def train_step(
+    neox_args, timers, data_iterator, model, optimizer, lr_scheduler, grpo=None, iteration=None
+):
     """Single training step."""
 
     # Pipeline parallelism schedules forward/backward/step
     if neox_args.is_pipe_parallel:
         reduced_loss = train_step_pipe(
-            neox_args=neox_args, timers=timers, model=model, data_iterator=data_iterator
+            neox_args=neox_args,
+            timers=timers,
+            model=model,
+            data_iterator=data_iterator,
+            grpo=grpo,
+            iteration=iteration,
         )
+    elif grpo is not None:
+        raise ValueError("grpo_enabled requires the pipeline engine (pipe-parallel-size >= 1)")
     else:
         losses = []
         for _ in range(neox_args.gradient_accumulation_steps):
@@ -529,12 +552,31 @@ def train_step(neox_args, timers, data_iterator, model, optimizer, lr_scheduler)
     return reduced_loss, skipped_iter
 
 
-def train_step_pipe(neox_args, timers, model, data_iterator):
+def train_step_pipe(neox_args, timers, model, data_iterator, grpo=None, iteration=None):
     """Single training step with DeepSpeed's pipeline parallel engine."""
 
     assert neox_args.deepspeed
-    loss = model.train_batch(data_iter=data_iterator)
-    loss_dict = {"lm_loss": loss}
+    if grpo is None:
+        loss = model.train_batch(data_iter=data_iterator)
+        loss_dict = {"lm_loss": loss}
+    else:
+        # CE + GRPO: one train_batch over this step's CE micro-batches (read here, so prompts come from the
+        # same samples) + GRPO micro-batches -> one summed gradient -> one optimizer step.
+        from megatron.grpo import STATS
+
+        n_ce = neox_args.gradient_accumulation_steps
+        ce_items = [next(data_iterator) for _ in range(n_ce)]
+        grpo_items, rollout_metrics = grpo.build_microbatches(model, ce_items, iteration)
+        STATS.reset()
+        model.micro_batches = n_ce + len(grpo_items)
+        try:
+            model.train_batch(data_iter=iter(ce_items + grpo_items))
+        finally:
+            model.micro_batches = n_ce
+        # lm_loss = CE-only mean (the engine's own loss also contains the GRPO micro-batches)
+        loss_dict = grpo.collect_metrics(rollout_metrics)
+        if neox_args.grpo_diag_interval and iteration % neox_args.grpo_diag_interval == 0:
+            loss_dict.update(grpo.grad_diagnostic(model, ce_items[0], grpo_items[0]))
     # Don't break Megatron's timers because we changed code paths.
     for t in [
         "forward",
@@ -556,6 +598,7 @@ def train(
     lr_scheduler,
     train_data_iterator,
     valid_data_iterator,
+    grpo=None,
 ):
     """Train the model function."""
 
@@ -584,6 +627,8 @@ def train(
             model=model,
             optimizer=optimizer,
             lr_scheduler=lr_scheduler,
+            grpo=grpo,
+            iteration=iteration,
         )
         iteration += 1
 
