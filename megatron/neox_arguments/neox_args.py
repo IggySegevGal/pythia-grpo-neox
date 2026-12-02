@@ -1020,6 +1020,19 @@ class NeoXArgsTraining(NeoXArgsTemplate):
     grpo_pad_rows: bool = False
     """grpo_split='chunks': pad GRPO rows to seq_length + 1 (masked) instead of short rows. Fallback only."""
 
+    grpo_stop_at_eod: bool = False
+    """grpo_split='chunks' with grpo_skip_eod_truth: a sample ends at its first <|endoftext|> (that token included).
+    Only those tokens are scored (every window is cut there) and trained; the tokens generated after it (the start of a
+    new document) are ignored. Generation itself still runs for the full length (rows keep one shape)."""
+
+    grpo_norm: Literal["seq", "fixed"] = "seq"
+    """GRPO loss normalization per sample. 'seq': mean over the sample's trained tokens (each sample weighs the same,
+    so a short sample pushes each of its tokens harder). 'fixed': sum over the trained tokens / grpo_norm_len
+    (every trained token weighs the same)."""
+
+    grpo_norm_len: int = None
+    """The divisor for grpo_norm='fixed' (e.g. grpo_truth_len: then rows of exactly that length are unchanged)."""
+
     grpo_gen_len: int = 160
     """L for grpo_split='encoder' (MiniLM: 160 Pythia tokens fit 99% of the time)."""
 

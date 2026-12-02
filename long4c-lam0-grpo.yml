@@ -1,0 +1,37 @@
+# CE + GRPO settings. Pass as a second config file:
+#   python deepy.py train.py <base>.yml grpo.yml
+# Only grpo_* keys here, so it merges with any base config without duplicate keys.
+# lambda = grpo_weight; G = grpo_group_size; 4 prompts x G=8 = 32 rows = same shape as a CE micro-batch.
+# L = grpo_gen_len = 160 (measured for MiniLM by reward_study.py), so P = 2049 - 160 = 1889.
+# Reward = MPNet (best agreement with the human ranking, TruthfulQA study). L stays 160: all encoders were
+# compared at L=160, and the MiniLM monitor (256 word pieces) still reads the whole continuation.
+{
+  "grpo_enabled": true,
+  "grpo_weight": 0,
+  "grpo_group_size": 8,
+  "grpo_prompts_per_microbatch": 4,
+  "grpo_microbatches": 2,
+
+  "grpo_split": "encoder",
+  "grpo_gen_len": 160,
+  "grpo_min_gen_len": 32,
+
+  "grpo_temperature": 1.0,
+  "grpo_top_k": 0,
+  "grpo_top_p": 1.0,
+  "grpo_clip_eps": 0.2,
+
+  "grpo_reward_encoder": "mpnet",
+  "grpo_monitor_encoders": ["minilm", "pythia_ref"],
+
+  "grpo_kl_beta": 0.0,
+  "grpo_kl_type": "k3",
+  "grpo_log_ref_kl": true,
+
+  "grpo_hf_dir": "/gpt-neox/hf-eleuther-143000",
+  "grpo_rollout_dtype": "fp32",
+  "grpo_gen_chunk": 1,
+  "grpo_eod_mode": "newline",
+  "grpo_seed": 4321,
+  "grpo_diag_interval": 50
+}

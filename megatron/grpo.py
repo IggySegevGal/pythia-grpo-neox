@@ -106,7 +106,10 @@ def combined_loss(output, labels, _fp16=False, neox_args=None, _unscaled=False):
         if a.grpo_kl_beta > 0:
             per_tok = per_tok + a.grpo_kl_beta * kl_tok
 
-    per_seq = (per_tok * mask).sum(1) / mask.sum(1).clamp(min=1.0)
+    if a.grpo_norm == "fixed":
+        per_seq = (per_tok * mask).sum(1) / float(a.grpo_norm_len)  # every trained token weighs A / grpo_norm_len
+    else:
+        per_seq = (per_tok * mask).sum(1) / mask.sum(1).clamp(min=1.0)  # per-sample mean: weight A / its length
     grpo = per_seq.mean()
 
     # DeepSpeed divides every micro-batch loss by the configured gradient_accumulation_steps (C1).
@@ -226,8 +229,21 @@ class RewardEncoder:
     def _means(self, id_lists, bs=32):
         out = []
         for i in range(0, len(id_lists), bs):
-            x = torch.tensor(np.stack(id_lists[i:i + bs]), dtype=torch.long, device=self.device)
-            out.append(self.lm.gpt_neox(x).last_hidden_state.float().mean(1))
+            batch = id_lists[i:i + bs]
+            n_tok = [len(x) for x in batch]
+            if min(n_tok) == max(n_tok):
+                x = torch.tensor(np.stack(batch), dtype=torch.long, device=self.device)
+                out.append(self.lm.gpt_neox(x).last_hidden_state.float().mean(1))
+                continue
+            # different lengths (grpo_stop_at_eod): pad at the end (causal, so earlier positions never see the
+            # padding) and average each sample over its own tokens only
+            m = max(n_tok)
+            x = torch.tensor(np.stack([np.pad(np.asarray(s), (0, m - len(s)), constant_values=EOD_ID) for s in batch]),
+                             dtype=torch.long, device=self.device)
+            ln = torch.tensor(n_tok, device=self.device)
+            keep = (torch.arange(m, device=self.device)[None, :] < ln[:, None]).float().unsqueeze(-1)
+            h = self.lm.gpt_neox(x).last_hidden_state.float()
+            out.append((h * keep).sum(1) / ln[:, None].float())
         return torch.cat(out)
 
     @torch.no_grad()
@@ -287,6 +303,9 @@ class GRPOHelper:
             self.P = S - self.L
             assert self.P >= 1 and self.P + self.L == S and self.P + self.L - 1 <= a.max_position_embeddings
             self.T, self.windows, self.n_chunks = self.L, [self.L], 1
+        assert not a.grpo_stop_at_eod or (self.chunks and a.grpo_skip_eod_truth), \
+            "grpo_stop_at_eod needs grpo_split 'chunks' + grpo_skip_eod_truth (truths never cross a document end)"
+        assert a.grpo_norm != "fixed" or (a.grpo_norm_len or 0) >= 1, "grpo_norm 'fixed' needs grpo_norm_len >= 1"
         self.G = a.grpo_group_size
         self.n_prompts = a.grpo_microbatches * a.grpo_prompts_per_microbatch
         n_ce = a.gradient_accumulation_steps * a.train_micro_batch_size_per_gpu
@@ -460,7 +479,12 @@ class GRPOHelper:
         # every sample is scored at each window (its first w tokens); monitors and text metrics use the
         # window w = T (same length as the truth) so they stay comparable across window settings
         lens = sorted(set(self.windows) | {T})
-        s_ids = {w: [samples[i, g, :w].tolist() for i in range(n) for g in range(G)] for w in lens}
+        # grpo_stop_at_eod: a sample ends at its first EOD (included); cut[k] = its length (L when it has none)
+        cut = torch.full((n * G,), L, dtype=torch.long)
+        if a.grpo_stop_at_eod:
+            pos1 = torch.arange(1, L + 1).expand(n * G, L)  # 1-based position of each generated token
+            cut = torch.where(samples.view(-1, L) == EOD_ID, pos1, torch.full_like(pos1, L)).min(1).values
+        s_ids = {w: [samples[i, g, :min(w, int(cut[i * G + g]))].tolist() for i in range(n) for g in range(G)] for w in lens}
         s_txt = {w: [_to_text(self.tok, x, eod) for x in s_ids[w]] for w in lens}
         rewards, by_w, n_trunc = {}, {}, 0
         for name, enc in self.encoders.items():
@@ -483,6 +507,7 @@ class GRPOHelper:
                     rewards[name] = r
         R, win = torch.stack([by_w[w] for w in self.windows]).max(0)  # best window per sample: [n, G]
         w_row = torch.tensor(self.windows)[win.view(-1)]  # trained tokens per row: [n*G]
+        w_row = torch.minimum(w_row, cut)  # grpo_stop_at_eod: nothing after the first EOD is trained
         std = R.std(1, unbiased=False, keepdim=True)
         adv = ((R - R.mean(1, keepdim=True)) / (std + 1e-4)).view(-1)
         t_rew = time.time() - t1
@@ -517,8 +542,11 @@ class GRPOHelper:
             "grpo_within_group_std": float(std.mean()), "grpo_frac_zero_std_groups": float((std < 1e-3).float().mean()),
             "grpo_truncated_frac": n_trunc / max(2 * len(s_txt[T]), 1),
             "grpo_eod_frac": float((samples == EOD_ID).float().mean()),
+            "grpo_trained_len": float(w_row.float().mean()),  # mean trained tokens per sample
             "grpo_rollout_s": t_gen, "grpo_reward_s": t_rew,
         }
+        if a.grpo_stop_at_eod:
+            m["grpo_eod_cut_frac"] = float((cut < L).float().mean())  # share of samples that ended at an EOD
         if self.chunks:
             m["grpo_reward_fixed"] = float(by_w[T].mean())  # reward of the w = T window: comparable across runs
             if len(self.windows) > 1:
@@ -568,6 +596,7 @@ class GRPOHelper:
         keep = ("lm_loss", "total_loss", "grpo_reward", "grpo_monitor_minilm", "grpo_monitor_pythia_ref",
                 "grpo_sample_nll", "grpo_distinct2")
         keep += ("grpo_reward_fixed",) + tuple(k for k in vals if k.startswith("grpo_win_frac_"))  # chunks mode only
+        keep += ("grpo_eod_frac", "grpo_trained_len", "grpo_eod_cut_frac")  # EOD in samples / grpo_stop_at_eod
         vals = {k: vals[k] for k in keep if k in vals}
         keys = sorted(vals)
         t = torch.tensor([vals[k] for k in keys], dtype=torch.float64, device=self.device)
